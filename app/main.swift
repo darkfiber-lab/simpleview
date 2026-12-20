@@ -1899,7 +1899,11 @@ extension ViewerController {
                 await sleep(0.5)
                 let before = imageView.contentsPixelWidth
                 _ = key(18, "1")
-                await sleep(1.0)
+                // The full-resolution decode is asynchronous and slow on CI machines: poll for it.
+                let t0 = Date()
+                while imageView.contentsPixelWidth <= before, Date().timeIntervalSince(t0) < 15 {
+                    await sleep(0.1)
+                }
                 print("zoom '1': zoomed=\(imageView.isZoomed) ppp=\(imageView.pointsPerPixel) bitmap \(before) -> \(imageView.contentsPixelWidth) | \(window.subtitle)")
                 _ = key(24, "=")
                 print("zoom '=': ppp=\(imageView.pointsPerPixel) | \(window.subtitle)")

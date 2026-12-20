@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Self-test** — the full-resolution zoom check waits for the decode instead of a fixed second, so it no longer fails on slow CI machines
+
 ---
 
 ## [1.0.0] - 2026-12-20
