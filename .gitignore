@@ -1,0 +1,13 @@
+# Build output
+build/
+
+# macOS
+.DS_Store
+
+# Legacy Go/Fyne prototypes (kept locally, not part of the Swift app)
+*.go
+go.mod
+go.sum
+poc
+simpleviewv5
+simpleviewv6
