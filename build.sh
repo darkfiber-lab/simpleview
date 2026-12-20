@@ -1,11 +1,24 @@
 #!/bin/bash
 # Builds SimpleView.app (native Swift/AppKit). Usage: ./build.sh [install]
 #   install  also copies the app to ~/Applications
+#
+# Environment:
+#   VERSION=1.2.3       stamp this version into the app (default: the one in app/Info.plist).
+#                       Pre-release suffixes (1.2.3-rc1, 1.2.3-pre.4+abc123) are allowed.
+#   UNIVERSAL=1         build for both Apple silicon and Intel (default: this Mac only)
 set -euo pipefail
 cd "$(dirname "$0")"
 
 APP=build/SimpleView.app
-ARCH=$(uname -m)
+VERSION=${VERSION:-}
+case "${VERSION}" in
+  *[!0-9A-Za-z.+-]*) echo "Invalid version string: ${VERSION}"; exit 1 ;;
+esac
+if [[ "${UNIVERSAL:-0}" == 1 ]]; then
+  ARCHS=(arm64 x86_64)
+else
+  ARCHS=("$(uname -m)")
+fi
 
 # App icon: (re)render app/AppIcon.icns when the icon script is newer than it.
 ICON=app/AppIcon.icns
@@ -29,13 +42,29 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp app/Info.plist "$APP/Contents/Info.plist"
 cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
 
-swiftc -O -swift-version 5 \
-  -target "$ARCH-apple-macos13.0" \
-  -o "$APP/Contents/MacOS/SimpleView" \
-  app/main.swift
+if [[ -n "$VERSION" ]]; then
+  # macOS wants plain numbers in the bundle versions; the full string (with any
+  # pre-release suffix) is kept in SimpleViewBuildVersion.
+  BASE=${VERSION%%[-+]*}
+  PLIST="$APP/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $BASE" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BASE" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Add :SimpleViewBuildVersion string $VERSION" "$PLIST"
+fi
+
+SLICES=()
+for arch in "${ARCHS[@]}"; do
+  mkdir -p "build/$arch"
+  swiftc -O -swift-version 5 \
+    -target "$arch-apple-macos13.0" \
+    -o "build/$arch/SimpleView" \
+    app/main.swift
+  SLICES+=("build/$arch/SimpleView")
+done
+lipo -create "${SLICES[@]}" -output "$APP/Contents/MacOS/SimpleView"
 
 codesign --force --sign - "$APP" >/dev/null
-echo "Built $APP"
+echo "Built $APP ($(lipo -archs "$APP/Contents/MacOS/SimpleView")${VERSION:+, version $VERSION})"
 
 if [[ "${1:-}" == "install" ]]; then
   mkdir -p "$HOME/Applications"

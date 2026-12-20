@@ -1,0 +1,39 @@
+# Copyright (C) 2026 darkfiber-lab
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Runs tests/selftest.sh: the app drives its own UI through every feature
+# (navigation, zoom, video and the ffmpeg fallback, trash/undo, folder watching).
+
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '29 5 * * 1'   # weekly, Monday 05:29 UTC: new macOS / Xcode images
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    name: Self-test
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install ffmpeg
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install ffmpeg
+
+      - name: Run self-test
+        run: ./tests/selftest.sh

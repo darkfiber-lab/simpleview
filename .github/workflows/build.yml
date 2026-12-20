@@ -1,0 +1,80 @@
+# Copyright (C) 2026 darkfiber-lab
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Builds the universal SimpleView.app on every push, and for releases (called by release.yml).
+
+name: Build
+
+on:
+  push:
+    branches:
+      - '**'
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build macOS universal
+    runs-on: macos-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "${INPUT_VERSION}" ]; then
+            VERSION="${INPUT_VERSION}"
+          else
+            VERSION=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
+            if [ -z "$VERSION" ]; then
+              VERSION="0.0.0-dev+$(git rev-parse --short HEAD)"
+            else
+              VERSION="${VERSION#v}"
+            fi
+          fi
+          case "${VERSION}" in
+            *[!0-9A-Za-z.+-]*) echo "Invalid version string: ${VERSION}"; exit 1 ;;
+          esac
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          UNIVERSAL: '1'
+        run: |
+          swiftc --version
+          ./build.sh
+          lipo -archs build/SimpleView.app/Contents/MacOS/SimpleView | grep -q 'x86_64 arm64'
+          codesign --verify --strict build/SimpleView.app
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist
+          # ditto keeps the bundle's structure, symlinks and signature intact.
+          ditto -c -k --sequesterRsrc --keepParent build/SimpleView.app \
+            "dist/SimpleView-v${VERSION}-macos-universal.zip"
+          ls -lah dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: simpleview-macos-universal
+          path: dist/*.zip
+          retention-days: 7

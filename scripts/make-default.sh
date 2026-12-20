@@ -32,7 +32,7 @@ for ext in extensions {
 var pending = types.count
 var failed = false
 for type in types {
-    NSWorkspace.shared.setDefaultApplication(at: app, toOpenContentType: type) { error in
+    NSWorkspace.shared.setDefaultApplication(at: app, toOpen: type) { error in
         DispatchQueue.main.async {
             if let error {
                 print("  ✗ \(type.identifier): \(error.localizedDescription)")

@@ -29,6 +29,24 @@ single Swift file, about 400 KB once built, with no dependencies.
 - **Move to Trash** with undo (⌘Z).
 - Drag and drop files or folders onto the window, and use Finder's **Open With**.
 
+## Download
+
+Get the latest `SimpleView-vX.Y.Z-macos-universal.zip` from
+[Releases](https://github.com/darkfiber-lab/simpleview/releases). It runs on Apple-silicon and
+Intel Macs. Unzip it and move **SimpleView.app** to Applications.
+
+SimpleView isn't notarized by Apple, so macOS blocks the first launch. Open
+**System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to the
+SimpleView message. You only need to do this once.
+
+To verify a download, check it against the release's checksums, or check its build
+provenance with the GitHub CLI:
+
+```sh
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+gh attestation verify SimpleView-vX.Y.Z-macos-universal.zip --repo darkfiber-lab/simpleview
+```
+
 ## Requirements
 
 - macOS 13 Ventura or later
@@ -40,6 +58,7 @@ single Swift file, about 400 KB once built, with no dependencies.
 ```sh
 ./build.sh            # builds build/SimpleView.app
 ./build.sh install    # also copies it to ~/Applications
+UNIVERSAL=1 VERSION=1.2.3 ./build.sh   # Apple silicon + Intel, with a version stamp
 ```
 
 To make SimpleView the default app for images (JPEG, PNG, HEIC, GIF, TIFF, WebP, BMP, AVIF,
@@ -77,6 +96,25 @@ scripts/make-default.sh --videos   # images and common video formats
   `-D SELFTEST`, and the app drives its own UI through each feature, checking 20 results.
   A window appears briefly while it runs. The trash/undo step really moves one generated
   test file to your Trash and back.
+
+## Releasing
+
+Changes go through pull requests, which are squash-merged. Notes for each change go under
+`[Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
+
+To release:
+
+1. Open a `release_X.Y.Z` pull request. In it, rename `[Unreleased]` to
+   `## [X.Y.Z] - YYYY-MM-DD`, add a fresh empty `[Unreleased]` section with a `---` separator
+   above it, and update `CFBundleShortVersionString` in `app/Info.plist`.
+2. Merge the pull request, then tag the merge commit and push the tag:
+   `git tag vX.Y.Z && git push origin vX.Y.Z`.
+3. The [Release workflow](.github/workflows/release.yml) builds the universal app, writes
+   SHA-256 checksums, signs the build provenance, and publishes the release with notes from the
+   changelog. Tags with a suffix, such as `v1.1.0-rc1`, are published as pre-releases.
+
+CI builds every push (`build.yml`) and runs the self-test on pull requests and weekly
+(`tests.yml`). The workflows themselves are checked by zizmor and OpenSSF Scorecard.
 
 ## License
 

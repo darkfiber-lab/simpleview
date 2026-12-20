@@ -1,0 +1,121 @@
+# Copyright (C) 2026 darkfiber-lab
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Publishes a GitHub release when a v* tag is pushed: universal app zip, SHA-256 checksums,
+# signed build provenance, and release notes taken from CHANGELOG.md.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+# Read-only by default; only the release job below gets write access.
+permissions:
+  contents: read
+
+jobs:
+
+  # ── Determine version from the tag ─────────────────────────────
+  version:
+    name: Determine release version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - name: Get version
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          case "${VERSION}" in
+            ''|*[!0-9A-Za-z.+-]*) echo "Invalid version string: ${VERSION}"; exit 1 ;;
+          esac
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Release version: ${VERSION}"
+
+  # ── Build ──────────────────────────────────────────────────────
+  build:
+    name: Build
+    needs: version
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  # ── Create GitHub Release ──────────────────────────────────────
+  create-release:
+    name: Create GitHub Release
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # create the release and upload files
+      id-token: write       # sign the build provenance (Sigstore)
+      attestations: write   # store the provenance attestation
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: simpleview-macos-universal
+          path: release/
+
+      - name: Generate checksums
+        run: |
+          cd release
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: 'release/*'
+
+      - name: Write release notes
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          # The section for this version in CHANGELOG.md, up to the next --- separator.
+          NOTES=$(awk -v v="## [${VERSION}]" 'index($0, v) == 1 {found=1; next} found && /^---/ {exit} found {print}' CHANGELOG.md)
+          if [ -z "$NOTES" ]; then
+            NOTES="See CHANGELOG.md for details."
+          fi
+          {
+            echo "$NOTES"
+            echo
+            echo "### Installing"
+            echo "1. Download \`SimpleView-v${VERSION}-macos-universal.zip\`, unzip it, and move **SimpleView.app** to Applications."
+            echo "2. SimpleView is not notarized by Apple, so the first launch is blocked: open **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to the SimpleView message. This is needed only once."
+            echo
+            echo "Optional: \`brew install ffmpeg\` to play MKV, AVI, WebM and other formats macOS can't play natively."
+            echo
+            echo "Verify the download: \`shasum -a 256 -c SHA256SUMS.txt\`, or \`gh attestation verify SimpleView-v${VERSION}-macos-universal.zip --repo ${GITHUB_REPOSITORY}\`."
+          } > release_notes.md
+          cat release_notes.md
+
+      # Uses the GitHub CLI preinstalled on the runner instead of a third-party
+      # action, so no external code runs with the release-writing token.
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          PRERELEASE=""
+          LATEST="--latest"
+          case "${VERSION}" in
+            *-*) PRERELEASE="--prerelease"; LATEST="--latest=false" ;;
+          esac
+          gh release create "${TAG}" release/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "SimpleView v${VERSION}" \
+            --notes-file release_notes.md \
+            ${PRERELEASE} ${LATEST}
