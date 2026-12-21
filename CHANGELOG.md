@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `SECURITY.md` with private vulnerability reporting, and Dependabot updates for the pinned GitHub Actions.
+
 ### Fixed
 - **Self-test** — the full-resolution zoom check waits for the decode instead of a fixed second, so it no longer fails on slow CI machines
 
