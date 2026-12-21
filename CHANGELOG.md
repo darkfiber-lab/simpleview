@@ -4,6 +4,8 @@
 
 ### Added
 
+- **Slideshow** (S, toolbar or View menu): full screen, loops through the folder, pictures stay up for 2, 3, 5, 10 or 20 seconds (View → Slideshow Interval) and videos play to the end. Space pauses it on a picture, Esc stops it.
+- **Drag files out**, like in Finder: drag the picture or a thumbnail into Finder, Mail, a browser or another app to copy the file. When zoomed in, a plain drag still pans; hold ⌘ to drag the file instead.
 - `SECURITY.md` with private vulnerability reporting, and Dependabot updates for the pinned GitHub Actions.
 
 ### Fixed

@@ -65,5 +65,9 @@ check  "wrap-around forwards"                    'wrap: swipe next from last -> 
 check  "horizontal scroll navigates"             'h-scroll dx=-1\.0: used=true index 0 -> 1'
 check  "new files appear without restart"        'has IMG_5=true'
 check  "externally deleted files disappear"      'after external delete: items=\[[^]]*\] '
+check  "slideshow advances"                      'slideshow: running=true advanced=true .*Slideshow'
+check  "slideshow pauses on Space"               'slideshow paused: paused=true stayed=true .*Slideshow paused'
+check  "Esc stops the slideshow"                 'slideshow Esc: running=false paused=false'
+check  "picture and thumbnail drag out the file" 'drag: canvas=([^ ]+) thumb=\1 current=\1$'
 check  "finished"                                'SELFTEST DONE'
 exit $fail

@@ -456,15 +456,28 @@ final class ImageCanvasView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        fileDragStart = nil
         if event.clickCount == 2 {
             smartZoom(at: convert(event.locationInWindow, from: nil))
             return
         }
-        isDragging = isZoomed
-        if isDragging { NSCursor.closedHand.push() }
+        // Zoomed in, a drag pans the picture; otherwise (or with ⌘) it drags the file out, like Finder.
+        isDragging = isZoomed && !event.modifierFlags.contains(.command)
+        if isDragging {
+            NSCursor.closedHand.push()
+        } else if hasImage {
+            fileDragStart = event.locationInWindow
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if let start = fileDragStart {
+            let p = event.locationInWindow
+            guard hypot(p.x - start.x, p.y - start.y) > 4 else { return }
+            fileDragStart = nil
+            beginFileDrag(with: event, from: convert(start, from: nil))
+            return
+        }
         guard isDragging else { return }
         pan.x += event.deltaX
         pan.y -= event.deltaY
@@ -473,14 +486,63 @@ final class ImageCanvasView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        fileDragStart = nil
         if isDragging {
             NSCursor.pop()
             isDragging = false
         }
     }
 
+    // MARK: Drag the file out (to Finder, Mail, a browser upload, …)
+
+    /// Supplies the file behind the picture on screen.
+    var fileURLForDrag: (() -> URL?)?
+    private var fileDragStart: NSPoint?
+
+    private func beginFileDrag(with event: NSEvent, from point: CGPoint) {
+        guard let url = fileURLForDrag?() else { return }
+        let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+        let preview = dragPreview()
+        let size = preview?.size ?? NSSize(width: 64, height: 64)
+        item.setDraggingFrame(
+            NSRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height),
+            contents: preview ?? NSWorkspace.shared.icon(forFile: url.path))
+        let session = beginDraggingSession(with: [item], event: event, source: self)
+        session.animatesToStartingPositionsOnCancelOrFail = true
+    }
+
+    /// A small copy of the picture as it's shown (rotation included) to follow the pointer.
+    private func dragPreview() -> NSImage? {
+        guard let contents = imageLayer.contents, CFGetTypeID(contents as CFTypeRef) == CGImage.typeID else { return nil }
+        let cg = contents as! CGImage
+        let quarterTurns = (rotation / 90) % 2
+        let w = CGFloat(cg.width), h = CGFloat(cg.height)
+        let shown = quarterTurns == 1 ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
+        let scale = min(1, 200 / max(shown.width, shown.height, 1))
+        let size = NSSize(width: (shown.width * scale).rounded(), height: (shown.height * scale).rounded())
+        let angle = -CGFloat(rotation) * .pi / 180
+        return NSImage(size: size, flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.translateBy(x: rect.midX, y: rect.midY)
+            ctx.rotate(by: angle)
+            let dw = w * scale, dh = h * scale
+            ctx.draw(cg, in: CGRect(x: -dw / 2, y: -dh / 2, width: dw, height: dh))
+            return true
+        }
+    }
+
     override func resetCursorRects() {
         if isZoomed { addCursorRect(bounds, cursor: .openHand) }
+    }
+}
+
+extension ImageCanvasView: NSDraggingSource {
+    func draggingSession(
+        _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        // Always a copy: dragging out of a viewer should never move the original away.
+        // Dropping back onto our own window would just reopen the same file, so refuse it.
+        context == .outsideApplication ? .copy : []
     }
 }
 
@@ -923,6 +985,7 @@ private enum ToolbarID {
     static let thumbs = NSToolbarItem.Identifier("thumbs")
     static let fullScreen = NSToolbarItem.Identifier("fullScreen")
     static let trash = NSToolbarItem.Identifier("trash")
+    static let slideshow = NSToolbarItem.Identifier("slideshow")
 }
 
 @MainActor
@@ -975,6 +1038,22 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
     private var pendingRescan: DispatchWorkItem?
     private let scanQueue = DispatchQueue(label: "simpleview.scan", qos: .utility)
 
+    // Slideshow.
+    static let slideshowIntervals = [2, 3, 5, 10, 20]
+    private var slideshowTimer: Timer?
+    private var slideshowPaused = false
+    private var slideshowEnteredFullScreen = false
+    private var slideStartedAt = Date()
+    /// True once the current picture is on screen (or failed to load), so its time starts then.
+    private var imageSettled = false
+    var slideshowIntervalOverride: Double?  // self-test only
+    private var isSlideshowRunning: Bool { slideshowTimer != nil }
+    private var slideshowInterval: Double {
+        if let slideshowIntervalOverride { return slideshowIntervalOverride }
+        let v = UserDefaults.standard.integer(forKey: "SlideshowInterval")
+        return Double(Self.slideshowIntervals.contains(v) ? v : 5)
+    }
+
     private var showThumbnails: Bool {
         get { UserDefaults.standard.bool(forKey: "ShowThumbnails") }
         set { UserDefaults.standard.set(newValue, forKey: "ShowThumbnails") }
@@ -1020,6 +1099,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
 
         imageView.onZoomChange = { [weak self] in self?.updateTitle() }
         imageView.onNeedsFullResolution = { [weak self] in self?.loadFullResolution() }
+        imageView.fileURLForDrag = { [weak self] in self?.currentItem?.url }
 
         playerView.controlsStyle = .floating
         playerView.videoGravity = .resizeAspect
@@ -1065,6 +1145,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
         thumbCollection.isSelectable = true
         thumbCollection.allowsEmptySelection = true
         thumbCollection.backgroundColors = [NSColor.windowBackgroundColor]
+        // Thumbnails can be dragged out as files (copied), like in Finder.
+        thumbCollection.setDraggingSourceOperationMask(.copy, forLocal: false)
+        thumbCollection.setDraggingSourceOperationMask([], forLocal: true)
         thumbScroll.documentView = thumbCollection
         thumbScroll.hasHorizontalScroller = true
         thumbScroll.hasVerticalScroller = false
@@ -1175,10 +1258,18 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
         case 119:  // End
             show(index: items.count - 1)
             return true
-        case 49:  // Space
-            togglePlayback(nil)
+        case 49:  // Space: play/pause the video, or pause/resume the slideshow on a picture
+            if isSlideshowRunning, currentItem?.kind != .video {
+                setSlideshowPaused(!slideshowPaused)
+            } else {
+                togglePlayback(nil)
+            }
             return true
-        case 53:  // Esc: zoomed → fit, full screen → window
+        case 53:  // Esc: slideshow → stop, zoomed → fit, full screen → window
+            if isSlideshowRunning {
+                stopSlideshow()
+                return true
+            }
             if imageView.isZoomed {
                 imageView.zoomToFit()
                 return true
@@ -1198,6 +1289,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
         case "r": rotate(nil)
         case "t": toggleThumbnails(nil)
         case "f": window.toggleFullScreen(nil)
+        case "s": toggleSlideshow(nil)
         case "=", "+": zoomIn(nil)
         case "-": zoomOut(nil)
         case "0": zoomToFit(nil)
@@ -1335,6 +1427,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
     }
 
     private func showEmptyState() {
+        stopSlideshow()
         stopVideo()
         loadToken += 1
         index = 0
@@ -1362,6 +1455,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
         status.hide()
         emptyState.isHidden = true
         currentImage = nil
+        imageSettled = false
+        slideStartedAt = Date()
         imageView.rotation = 0
         updateTitle()
         syncThumbnailSelection()
@@ -1373,6 +1468,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
             imagePipeline.maxPixel = maxDisplayPixels()
             if let cached = imagePipeline.cached(item.url) {
                 currentImage = cached
+                imageSettled = true
                 imageView.show(cached)
             } else {
                 // Keep the previous picture up while decoding; only show a spinner if it's slow.
@@ -1384,6 +1480,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
                     guard let self, token == self.loadToken else { return }
                     self.status.hide()
                     self.currentImage = image
+                    self.imageSettled = true
                     self.imageView.show(image)
                     if image == nil { self.status.show("Can't display “\(item.url.lastPathComponent)”", spinning: false) }
                 }
@@ -1487,6 +1584,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
         if imageView.isZoomed {
             subtitle += "  ·  \(Int((imageView.pointsPerPixel * 100).rounded()))%"
         }
+        if isSlideshowRunning {
+            subtitle += slideshowPaused ? "  ·  Slideshow paused" : "  ·  Slideshow"
+        }
         window.subtitle = subtitle
     }
 
@@ -1519,6 +1619,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
         player.preventsDisplaySleepDuringVideoPlayback = true
         playerView.player = player
         status.hide()
+        if isSlideshowRunning && !slideshowPaused { player.play() }
 
         let fromConversion = converter.isConvertedOutput(asset.url)
         itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
@@ -1603,6 +1704,105 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
 
     @objc func zoomToActualSize(_ sender: Any?) {
         if currentItem?.kind == .image { imageView.zoomToActualSize() }
+    }
+
+    // MARK: Slideshow
+
+    @objc func toggleSlideshow(_ sender: Any?) {
+        if isSlideshowRunning { stopSlideshow() } else { startSlideshow(fullScreen: true) }
+    }
+
+    @objc func setSlideshowInterval(_ sender: NSMenuItem) {
+        UserDefaults.standard.set(sender.tag, forKey: "SlideshowInterval")
+        slideStartedAt = Date()
+    }
+
+    /// Steps through the folder (looping), full screen. Pictures stay up for the chosen interval;
+    /// videos play to the end before moving on.
+    func startSlideshow(fullScreen: Bool) {
+        guard items.count > 1, !isSlideshowRunning else { return }
+        slideshowPaused = false
+        slideStartedAt = Date()
+        if imageView.isZoomed { imageView.zoomToFit() }
+        if fullScreen && !isFullScreen {
+            slideshowEnteredFullScreen = true
+            window.toggleFullScreen(nil)
+        }
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.slideshowTick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        slideshowTimer = timer
+        if currentItem?.kind == .video { playerView.player?.play() }
+        NSCursor.setHiddenUntilMouseMoves(true)
+        slideshowStateChanged()
+    }
+
+    func stopSlideshow() {
+        guard let timer = slideshowTimer else { return }
+        timer.invalidate()
+        slideshowTimer = nil
+        setSlideshowPaused(false)
+        if slideshowEnteredFullScreen {
+            slideshowEnteredFullScreen = false
+            if isFullScreen { window.toggleFullScreen(nil) }
+        }
+        slideshowStateChanged()
+    }
+
+    private func setSlideshowPaused(_ paused: Bool) {
+        guard paused != slideshowPaused else { return }
+        slideshowPaused = paused
+        if paused {
+            status.show("Slideshow paused — press Space to continue", spinning: false)
+        } else {
+            status.hide()
+            slideStartedAt = Date()  // give the current picture its full time again
+        }
+        updateTitle()
+    }
+
+    private func slideshowStateChanged() {
+        updateTitle()
+        if let item = window.toolbar?.items.first(where: { $0.itemIdentifier == ToolbarID.slideshow }) {
+            let running = isSlideshowRunning
+            item.image = NSImage(systemSymbolName: running ? "stop.circle" : "play.rectangle",
+                                 accessibilityDescription: running ? "Stop Slideshow" : "Slideshow")
+            item.toolTip = running ? "Stop Slideshow (Esc)" : "Slideshow (S)"
+        }
+        window.toolbar?.validateVisibleItems()
+    }
+
+    private func slideshowTick() {
+        guard !slideshowPaused, let item = currentItem else { return }
+        guard items.count > 1 else { return stopSlideshow() }
+        let elapsed = Date().timeIntervalSince(slideStartedAt)
+        switch item.kind {
+        case .image:
+            // Time a picture from when it appears, not from when it started loading.
+            guard imageSettled else {
+                slideStartedAt = Date()
+                return
+            }
+            if elapsed >= slideshowInterval { advanceSlide() }
+        case .video:
+            if let player = playerView.player, let playing = player.currentItem {
+                // Wait for the end; a video the user paused stays until they resume it.
+                if playing.status == .failed {
+                    if elapsed >= slideshowInterval { advanceSlide() }
+                } else if playing.duration.isNumeric, playing.duration.seconds > 0,
+                          player.currentTime().seconds >= playing.duration.seconds - 0.05 {
+                    advanceSlide()
+                }
+            } else if conversionJob == nil, elapsed >= slideshowInterval {
+                advanceSlide()  // couldn't be played (the error is on screen): move on
+            }
+        }
+    }
+
+    private func advanceSlide() {
+        showNext(nil)
+        NSCursor.setHiddenUntilMouseMoves(true)
     }
 
     // MARK: Trash (with undo)
@@ -1711,6 +1911,16 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
             return isMain && currentItem?.kind == .image && imageView.hasImage
         case #selector(moveToTrash(_:)): return isMain && currentItem != nil
         case #selector(togglePlayback(_:)): return isMain && playerView.player != nil
+        case #selector(toggleSlideshow(_:)):
+            if let menuItem = item as? NSMenuItem {
+                menuItem.title = isSlideshowRunning ? "Stop Slideshow" : "Start Slideshow"
+            }
+            return isMain && (isSlideshowRunning || items.count > 1)
+        case #selector(setSlideshowInterval(_:)):
+            if let menuItem = item as? NSMenuItem {
+                menuItem.state = menuItem.tag == Int(slideshowInterval) ? .on : .off
+            }
+            return true
         case #selector(toggleThumbnails(_:)):
             if let menuItem = item as? NSMenuItem { menuItem.state = showThumbnails ? .on : .off }
             return isMain && !items.isEmpty
@@ -1759,6 +1969,16 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
         show(index: path.item)
     }
 
+    func collectionView(
+        _ collectionView: NSCollectionView, canDragItemsAt indexPaths: Set<IndexPath>, with event: NSEvent
+    ) -> Bool { true }
+
+    func collectionView(
+        _ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath
+    ) -> NSPasteboardWriting? {
+        items.indices.contains(indexPath.item) ? items[indexPath.item].url as NSURL : nil
+    }
+
     private func requestThumbnail(_ url: URL) {
         guard !pendingThumbs.contains(url) else { return }
         pendingThumbs.insert(url)
@@ -1785,7 +2005,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [ToolbarID.open, .flexibleSpace, ToolbarID.prev, ToolbarID.next, .space,
-         ToolbarID.rotate, ToolbarID.thumbs, ToolbarID.trash, ToolbarID.fullScreen]
+         ToolbarID.rotate, ToolbarID.thumbs, ToolbarID.trash, ToolbarID.slideshow, ToolbarID.fullScreen]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -1804,6 +2024,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
         case ToolbarID.rotate: spec = ("Rotate", "rotate.right", #selector(rotate(_:)))
         case ToolbarID.thumbs: spec = ("Thumbnails", "rectangle.bottomthird.inset.filled", #selector(toggleThumbnails(_:)))
         case ToolbarID.trash: spec = ("Move to Trash", "trash", #selector(moveToTrash(_:)))
+        case ToolbarID.slideshow: spec = ("Slideshow", "play.rectangle", #selector(toggleSlideshow(_:)))
         case ToolbarID.fullScreen: spec = ("Full Screen", "arrow.up.left.and.arrow.down.right", #selector(toggleFullScreenAction(_:)))
         default: return nil
         }
@@ -1827,6 +2048,11 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
 
     func windowDidExitFullScreen(_ notification: Notification) {
         applyThumbnailVisibility(thumbsBeforeFullScreen)
+        // Leaving the slideshow's full screen some other way (⌃⌘F, the green button) ends it too.
+        if slideshowEnteredFullScreen {
+            slideshowEnteredFullScreen = false
+            stopSlideshow()
+        }
     }
 
     func windowDidChangeScreen(_ notification: Notification) {
@@ -1834,10 +2060,12 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
     }
 
     func windowWillClose(_ notification: Notification) {
+        stopSlideshow()
         stopVideo()
     }
 
     func shutdown() {
+        slideshowTimer?.invalidate()
         stopVideo()
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
@@ -1979,6 +2207,28 @@ extension ViewerController {
             for _ in 0..<items.count { _ = key(123, "") }
             await sleep(2)
             print("after rapid ← : index=\(index) title=\(window.title) player=\(playerView.player != nil)")
+            // Slideshow: advances by itself, Space pauses it on a picture, Esc stops it.
+            if let start = items.firstIndex(where: { $0.kind == .image }) {
+                show(index: start)
+                await sleep(0.5)
+                slideshowIntervalOverride = 0.6
+                startSlideshow(fullScreen: false)
+                await sleep(1.8)
+                print("slideshow: running=\(isSlideshowRunning) advanced=\(index != start) index \(start) -> \(index) | \(window.subtitle)")
+                show(index: start)
+                await sleep(0.5)
+                _ = key(49, " ")
+                await sleep(1.5)
+                print("slideshow paused: paused=\(slideshowPaused) stayed=\(index == start) | \(window.subtitle)")
+                _ = key(49, " ")
+                _ = key(53, "")
+                print("slideshow Esc: running=\(isSlideshowRunning) paused=\(slideshowPaused)")
+                slideshowIntervalOverride = nil
+            }
+            // Drag out: the picture and the thumbnails hand over the file itself.
+            let canvasURL = imageView.fileURLForDrag?()
+            let thumbWriter = collectionView(thumbCollection, pasteboardWriterForItemAt: IndexPath(item: index, section: 0)) as? NSURL
+            print("drag: canvas=\(canvasURL?.lastPathComponent ?? "nil") thumb=\(thumbWriter?.lastPathComponent ?? "nil") current=\(items[index].url.lastPathComponent)")
             print("SELFTEST DONE")
             NSApp.terminate(nil)
         }
@@ -2070,6 +2320,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .separator(),
             item("Move to Trash", #selector(ViewerController.moveToTrash(_:)), "\u{8}", target: viewer),
         ])
+        let intervalMenu = NSMenuItem(title: "Slideshow Interval", action: nil, keyEquivalent: "")
+        intervalMenu.submenu = NSMenu(title: "Slideshow Interval")
+        for seconds in ViewerController.slideshowIntervals {
+            let mi = item("\(seconds) Seconds", #selector(ViewerController.setSlideshowInterval(_:)), "", [], target: viewer)
+            mi.tag = seconds
+            intervalMenu.submenu?.addItem(mi)
+        }
         // Bare-key shortcuts are handled by the key monitor; listing them here makes them discoverable.
         submenu("View", [
             item("Previous", #selector(ViewerController.showPrevious(_:)), left, [], target: viewer),
@@ -2085,6 +2342,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .separator(),
             item("Show Thumbnails", #selector(ViewerController.toggleThumbnails(_:)), "t", [], target: viewer),
             item("Toggle Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
+            .separator(),
+            item("Start Slideshow", #selector(ViewerController.toggleSlideshow(_:)), "s", [], target: viewer),
+            intervalMenu,
         ])
         let windowMenu = NSMenu(title: "Window")
         windowMenu.addItem(item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"))
