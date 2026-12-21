@@ -26,6 +26,10 @@ single Swift file, about 400 KB once built, with no dependencies.
   last file to the first. There's an optional thumbnail strip, and files appear in Finder
   order.
 - **Live folder**: files added, removed or renamed in the folder show up without reopening it.
+- **Slideshow**: full screen, loops through the folder, pictures stay up for 2–20 seconds and
+  videos play to the end. Space pauses it, Esc ends it.
+- **Drag files out** like in Finder: drag the picture (or a thumbnail) into Finder, Mail, a
+  browser upload or any other app to copy the file there.
 - **Move to Trash** with undo (⌘Z).
 - Drag and drop files or folders onto the window, and use Finder's **Open With**.
 
@@ -84,6 +88,8 @@ scripts/make-default.sh --videos   # images and common video formats
 | Skip ±5 s in video | ⌥← / ⌥→ | |
 | Thumbnails | T | |
 | Full screen | F or ⌃⌘F, Esc to leave | |
+| Slideshow | S to start, Space to pause, Esc to stop (interval in View menu) | Toolbar button |
+| Copy the file somewhere else | | Drag the picture or a thumbnail out (⌘-drag when zoomed in) |
 | Move to Trash | Delete or ⌘⌫ (undo with ⌘Z) | |
 | Open | ⌘O | Drop a file or folder on the window |
 
