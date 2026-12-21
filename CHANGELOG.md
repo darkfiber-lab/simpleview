@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+---
+
+## [1.1.0] - 2026-12-21
+
 ### Added
 
 - **Slideshow** (S, toolbar or View menu): full screen, loops through the folder, pictures stay up for 2, 3, 5, 10 or 20 seconds (View → Slideshow Interval) and videos play to the end. Space pauses it on a picture, Esc stops it.
@@ -9,7 +13,8 @@
 - `SECURITY.md` with private vulnerability reporting, and Dependabot updates for the pinned GitHub Actions.
 
 ### Fixed
-- **Self-test** — the full-resolution zoom check waits for the decode instead of a fixed second, so it no longer fails on slow CI machines
+
+- **Self-test**: the full-resolution zoom check waits for the decode instead of a fixed second, so it no longer fails on slow CI machines.
 
 ---
 
