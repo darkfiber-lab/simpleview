@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+---
+
+## [1.2.0] - 2026-12-24
+
 ### Added
 
 - **Right-click menu** on the picture, the video and the thumbnails (Control-click works too): Open With, Get Info, Copy, Copy Image, Copy Path, Show in Finder and Move to Trash. The same commands are in the File and Edit menus (⌘I, ⌘C, ⇧⌘C, ⌥⌘C, ⇧⌘R).
