@@ -790,6 +790,463 @@ final class VideoConverter {
     }
 }
 
+// MARK: - Get Info: file, camera, location and video details
+
+struct InfoRow: Sendable {
+    let label: String
+    let value: String
+}
+
+struct InfoSection: Sendable {
+    let title: String
+    var rows: [InfoRow] = []
+
+    mutating func add(_ label: String, _ value: String?) {
+        guard let value, !value.isEmpty else { return }
+        rows.append(InfoRow(label: label, value: value))
+    }
+}
+
+struct InfoReport: Sendable {
+    var sections: [InfoSection] = []
+    var latitude: Double?
+    var longitude: Double?
+
+    mutating func add(_ section: InfoSection) {
+        if !section.rows.isEmpty { sections.append(section) }
+    }
+}
+
+/// Reads everything worth showing about a file. Runs off the main thread; reads metadata only.
+enum MediaInfo {
+    nonisolated static func gather(_ url: URL, kind: MediaKind, ffprobe: URL?) async -> InfoReport {
+        var report = InfoReport()
+        report.add(fileSection(url))
+        switch kind {
+        case .image: imageSections(url, into: &report)
+        case .video: await videoSections(url, ffprobe: ffprobe, into: &report)
+        }
+        return report
+    }
+
+    // MARK: File
+
+    nonisolated private static func fileSection(_ url: URL) -> InfoSection {
+        var s = InfoSection(title: "File")
+        let keys: Set<URLResourceKey> = [.localizedTypeDescriptionKey, .fileSizeKey, .creationDateKey,
+                                         .contentModificationDateKey]
+        let rv = try? url.resourceValues(forKeys: keys)
+        s.add("Name", url.lastPathComponent)
+        s.add("Kind", rv?.localizedTypeDescription)
+        if let size = rv?.fileSize {
+            let bytes = size.formatted(.number)
+            s.add("Size", "\(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)) (\(bytes) bytes)")
+        }
+        s.add("Created", rv?.creationDate.map(format))
+        s.add("Modified", rv?.contentModificationDate.map(format))
+        s.add("Where", (url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath)
+        return s
+    }
+
+    // MARK: Images (ImageIO properties: EXIF, TIFF, GPS)
+
+    nonisolated private static func imageSections(_ url: URL, into report: inout InfoReport) {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, CGImageSourceGetPrimaryImageIndex(src), nil)
+                as? [CFString: Any]
+        else { return }
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+        let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+        let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any] ?? [:]
+
+        var image = InfoSection(title: "Image")
+        if let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int {
+            let rotated = ((props[kCGImagePropertyOrientation] as? Int) ?? 1) >= 5
+            let (dw, dh) = rotated ? (h, w) : (w, h)
+            let mp = Double(w * h) / 1_000_000
+            image.add("Dimensions", "\(dw) × \(dh)" + (mp >= 0.1 ? String(format: " (%.1f MP)", mp) : ""))
+        }
+        if let type = CGImageSourceGetType(src) as String? {
+            image.add("Format", UTType(type)?.localizedDescription ?? type)
+        }
+        let frames = CGImageSourceGetCount(src)
+        if frames > 1 { image.add("Frames", "\(frames)") }
+        var color = props[kCGImagePropertyColorModel] as? String
+        if let depth = props[kCGImagePropertyDepth] as? Int { color = [color, "\(depth)-bit"].compactMap { $0 }.joined(separator: ", ") }
+        image.add("Color", color)
+        image.add("Color profile", props[kCGImagePropertyProfileName] as? String)
+        if let dpi = props[kCGImagePropertyDPIWidth] as? Double { image.add("Resolution", "\(Int(dpi.rounded())) dpi") }
+        report.add(image)
+
+        var camera = InfoSection(title: "Camera")
+        if let taken = exif[kCGImagePropertyExifDateTimeOriginal] as? String {
+            camera.add("Taken", exifDate(taken, offset: exif[kCGImagePropertyExifOffsetTimeOriginal] as? String))
+        }
+        let make = (tiff[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespaces)
+        let model = (tiff[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespaces)
+        if let model, let make, !model.lowercased().hasPrefix(make.lowercased()) {
+            camera.add("Camera", "\(make) \(model)")
+        } else {
+            camera.add("Camera", model ?? make)
+        }
+        camera.add("Lens", exif[kCGImagePropertyExifLensModel] as? String)
+        var exposure: [String] = []
+        if let t = exif[kCGImagePropertyExifExposureTime] as? Double, t > 0 {
+            exposure.append(t < 1 ? "1/\(Int((1 / t).rounded())) s" : String(format: "%g s", t))
+        }
+        if let f = exif[kCGImagePropertyExifFNumber] as? Double { exposure.append(String(format: "ƒ/%g", f)) }
+        if let iso = (exif[kCGImagePropertyExifISOSpeedRatings] as? [Int])?.first { exposure.append("ISO \(iso)") }
+        camera.add("Exposure", exposure.isEmpty ? nil : exposure.joined(separator: "  ·  "))
+        if let focal = exif[kCGImagePropertyExifFocalLength] as? Double {
+            var text = String(format: "%g mm", focal)
+            if let eq = exif[kCGImagePropertyExifFocalLenIn35mmFilm] as? Int, eq > 0 { text += " (\(eq) mm equivalent)" }
+            camera.add("Focal length", text)
+        }
+        if let flash = exif[kCGImagePropertyExifFlash] as? Int { camera.add("Flash", flash & 1 == 1 ? "Fired" : "Off") }
+        camera.add("Software", tiff[kCGImagePropertyTIFFSoftware] as? String)
+        report.add(camera)
+
+        var location = InfoSection(title: "Location")
+        if var lat = gps[kCGImagePropertyGPSLatitude] as? Double, var lon = gps[kCGImagePropertyGPSLongitude] as? Double {
+            if (gps[kCGImagePropertyGPSLatitudeRef] as? String) == "S" { lat = -lat }
+            if (gps[kCGImagePropertyGPSLongitudeRef] as? String) == "W" { lon = -lon }
+            location.add("Coordinates", coordinates(lat, lon))
+            report.latitude = lat
+            report.longitude = lon
+        }
+        if var alt = gps[kCGImagePropertyGPSAltitude] as? Double {
+            if (gps[kCGImagePropertyGPSAltitudeRef] as? Int) == 1 { alt = -alt }
+            location.add("Altitude", "\(Int(alt.rounded())) m")
+        }
+        if let dir = gps[kCGImagePropertyGPSImgDirection] as? Double {
+            location.add("Facing", "\(Int(dir.rounded()))° \(compass(dir))")
+        }
+        report.add(location)
+    }
+
+    // MARK: Videos (AVFoundation, with ffprobe for formats macOS can't open)
+
+    nonisolated private static func videoSections(_ url: URL, ffprobe: URL?, into report: inout InfoReport) async {
+        let asset = AVURLAsset(url: url)
+        let tracks = (try? await asset.load(.tracks)) ?? []
+        guard tracks.contains(where: { $0.mediaType == .video }) else {
+            if let ffprobe { probeSections(url, ffprobe: ffprobe, into: &report) }
+            return
+        }
+        var video = InfoSection(title: "Video")
+        if let d = try? await asset.load(.duration), d.isNumeric, d.seconds > 0 { video.add("Duration", duration(d.seconds)) }
+        if let track = tracks.first(where: { $0.mediaType == .video }) {
+            if let (size, transform) = try? await track.load(.naturalSize, .preferredTransform) {
+                let s = size.applying(transform)
+                video.add("Dimensions", "\(Int(abs(s.width))) × \(Int(abs(s.height)))")
+            }
+            if let formats = try? await track.load(.formatDescriptions), let f = formats.first {
+                video.add("Codec", codecName(CMFormatDescriptionGetMediaSubType(f)))
+            }
+            if let fps = try? await track.load(.nominalFrameRate), fps > 0 { video.add("Frame rate", String(format: "%.3g fps", fps)) }
+            if let rate = try? await track.load(.estimatedDataRate), rate > 0 { video.add("Bit rate", bitRate(Double(rate))) }
+        }
+        if let track = tracks.first(where: { $0.mediaType == .audio }),
+           let formats = try? await track.load(.formatDescriptions), let f = formats.first {
+            var parts = [codecName(CMFormatDescriptionGetMediaSubType(f))]
+            if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(f)?.pointee {
+                parts.append(channels(Int(asbd.mChannelsPerFrame)))
+                parts.append(String(format: "%g kHz", asbd.mSampleRate / 1000))
+            }
+            video.add("Audio", parts.joined(separator: ", "))
+        }
+        report.add(video)
+
+        let metadata = (try? await asset.load(.metadata)) ?? []
+        func first(_ ids: [AVMetadataIdentifier]) async -> AVMetadataItem? {
+            for id in ids {
+                if let item = AVMetadataItem.metadataItems(from: metadata, filteredByIdentifier: id).first { return item }
+            }
+            return nil
+        }
+        var recording = InfoSection(title: "Recording")
+        if let item = await first([.quickTimeMetadataCreationDate, .commonIdentifierCreationDate]) {
+            if let date = try? await item.load(.dateValue) {
+                recording.add("Recorded", format(date))
+            } else {
+                recording.add("Recorded", try? await item.load(.stringValue))
+            }
+        }
+        let make = try? await first([.quickTimeMetadataMake, .commonIdentifierMake])?.load(.stringValue)
+        let model = try? await first([.quickTimeMetadataModel, .commonIdentifierModel])?.load(.stringValue)
+        recording.add("Camera", [make ?? nil, model ?? nil].compactMap { $0 }.joined(separator: " "))
+        recording.add("Software", (try? await first([.quickTimeMetadataSoftware, .commonIdentifierSoftware])?.load(.stringValue)) ?? nil)
+        report.add(recording)
+
+        if let iso = (try? await first([.quickTimeMetadataLocationISO6709, .commonIdentifierLocation])?.load(.stringValue)) ?? nil {
+            addLocation(iso6709: iso, into: &report)
+        }
+    }
+
+    nonisolated private static func probeSections(_ url: URL, ffprobe: URL, into report: inout InfoReport) {
+        let p = Process()
+        p.executableURL = ffprobe
+        p.arguments = ["-v", "error", "-show_entries",
+                       "stream=codec_type,codec_name,width,height,avg_frame_rate,channels,sample_rate"
+                       + ":format=duration,bit_rate:format_tags=creation_time,location,com.apple.quicktime.location.ISO6709",
+                       "-of", "json", url.path]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        let streams = json["streams"] as? [[String: Any]] ?? []
+        let container = json["format"] as? [String: Any] ?? [:]
+        let tags = container["tags"] as? [String: Any] ?? [:]
+
+        var video = InfoSection(title: "Video")
+        if let d = (container["duration"] as? String).flatMap(Double.init) { video.add("Duration", duration(d)) }
+        if let v = streams.first(where: { $0["codec_type"] as? String == "video" }) {
+            if let w = v["width"] as? Int, let h = v["height"] as? Int { video.add("Dimensions", "\(w) × \(h)") }
+            video.add("Codec", (v["codec_name"] as? String).map(ffmpegCodecName))
+            if let r = v["avg_frame_rate"] as? String {
+                let parts = r.split(separator: "/").compactMap { Double($0) }
+                if parts.count == 2, parts[1] > 0, parts[0] > 0 { video.add("Frame rate", String(format: "%.3g fps", parts[0] / parts[1])) }
+            }
+        }
+        if let b = (container["bit_rate"] as? String).flatMap(Double.init) { video.add("Bit rate", bitRate(b)) }
+        if let a = streams.first(where: { $0["codec_type"] as? String == "audio" }) {
+            var parts = [(a["codec_name"] as? String).map(ffmpegCodecName) ?? "Audio"]
+            if let c = a["channels"] as? Int { parts.append(channels(c)) }
+            if let sr = (a["sample_rate"] as? String).flatMap(Double.init) { parts.append(String(format: "%g kHz", sr / 1000)) }
+            video.add("Audio", parts.joined(separator: ", "))
+        }
+        video.add("Container", url.pathExtension.uppercased())
+        report.add(video)
+
+        var recording = InfoSection(title: "Recording")
+        if let created = tags["creation_time"] as? String {
+            recording.add("Recorded", ISO8601DateFormatter().date(from: created.replacingOccurrences(
+                of: "\\.\\d+", with: "", options: .regularExpression)).map(format) ?? created)
+        }
+        report.add(recording)
+        if let iso = (tags["com.apple.quicktime.location.ISO6709"] ?? tags["location"]) as? String {
+            addLocation(iso6709: iso, into: &report)
+        }
+    }
+
+    /// "+47.3769+008.5417+408.000/" → coordinates and altitude.
+    nonisolated private static func addLocation(iso6709: String, into report: inout InfoReport) {
+        var numbers: [Double] = []
+        var current = ""
+        for ch in iso6709 {
+            if ch == "+" || ch == "-" || ch == "/" {
+                if let n = Double(current) { numbers.append(n) }
+                current = ch == "/" ? "" : String(ch)
+            } else {
+                current.append(ch)
+            }
+        }
+        if let n = Double(current) { numbers.append(n) }
+        guard numbers.count >= 2, abs(numbers[0]) <= 90, abs(numbers[1]) <= 180 else { return }
+        var location = InfoSection(title: "Location")
+        location.add("Coordinates", coordinates(numbers[0], numbers[1]))
+        if numbers.count >= 3 { location.add("Altitude", "\(Int(numbers[2].rounded())) m") }
+        report.latitude = numbers[0]
+        report.longitude = numbers[1]
+        report.add(location)
+    }
+
+    // MARK: Formatting
+
+    nonisolated static func format(_ date: Date) -> String {
+        date.formatted(date: .abbreviated, time: .standard)
+    }
+
+    /// EXIF dates are wall-clock time where the photo was taken ("2024:06:01 12:34:56").
+    nonisolated static func exifDate(_ text: String, offset: String?) -> String {
+        let n = text.split(whereSeparator: { $0 == ":" || $0 == " " }).compactMap { Int($0) }
+        guard n.count >= 6, let utc = TimeZone(secondsFromGMT: 0) else { return text }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = utc
+        guard let date = calendar.date(from: DateComponents(year: n[0], month: n[1], day: n[2],
+                                                            hour: n[3], minute: n[4], second: n[5]))
+        else { return text }
+        var style = Date.FormatStyle(date: .abbreviated, time: .standard)
+        style.timeZone = utc
+        return date.formatted(style) + (offset.map { " (UTC\($0))" } ?? "")
+    }
+
+    nonisolated static func coordinates(_ lat: Double, _ lon: Double) -> String {
+        String(format: "%.5f° %@, %.5f° %@", abs(lat), lat < 0 ? "S" : "N", abs(lon), lon < 0 ? "W" : "E")
+    }
+
+    nonisolated private static func compass(_ degrees: Double) -> String {
+        let names = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+        return names[Int(((degrees.truncatingRemainder(dividingBy: 360) + 360 + 22.5) / 45)) % 8]
+    }
+
+    nonisolated private static func duration(_ seconds: Double) -> String {
+        let s = Int(seconds.rounded())
+        return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
+                         : String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    nonisolated private static func bitRate(_ bps: Double) -> String {
+        bps >= 1_000_000 ? String(format: "%.1f Mbit/s", bps / 1_000_000) : String(format: "%.0f kbit/s", bps / 1000)
+    }
+
+    nonisolated private static func channels(_ n: Int) -> String {
+        switch n {
+        case 1: return "mono"
+        case 2: return "stereo"
+        case 6: return "5.1"
+        case 8: return "7.1"
+        default: return "\(n) channels"
+        }
+    }
+
+    nonisolated private static func codecName(_ code: FourCharCode) -> String {
+        let fourCC = String(bytes: [24, 16, 8, 0].map { UInt8((code >> $0) & 0xFF) }, encoding: .macOSRoman) ?? "?"
+        let names: [String: String] = [
+            "avc1": "H.264", "avc3": "H.264", "hvc1": "HEVC (H.265)", "hev1": "HEVC (H.265)",
+            "vp09": "VP9", "av01": "AV1", "mp4v": "MPEG-4", "jpeg": "Motion JPEG",
+            "ap4h": "ProRes 4444", "ap4x": "ProRes 4444 XQ", "apch": "ProRes 422 HQ", "apcn": "ProRes 422",
+            "apcs": "ProRes 422 LT", "apco": "ProRes 422 Proxy",
+            "aac ": "AAC", ".mp3": "MP3", "alac": "Apple Lossless", "ac-3": "Dolby Digital",
+            "ec-3": "Dolby Digital Plus", "lpcm": "PCM", "opus": "Opus", "fLaC": "FLAC",
+        ]
+        return names[fourCC] ?? fourCC.trimmingCharacters(in: .whitespaces)
+    }
+
+    nonisolated private static func ffmpegCodecName(_ name: String) -> String {
+        let names = ["h264": "H.264", "hevc": "HEVC (H.265)", "vp8": "VP8", "vp9": "VP9", "av1": "AV1",
+                     "mpeg4": "MPEG-4", "mpeg2video": "MPEG-2", "wmv3": "Windows Media Video 9",
+                     "aac": "AAC", "mp3": "MP3", "opus": "Opus", "vorbis": "Vorbis", "flac": "FLAC",
+                     "ac3": "Dolby Digital", "eac3": "Dolby Digital Plus", "wmav2": "Windows Media Audio"]
+        return names[name] ?? name.uppercased()
+    }
+}
+
+private final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// Floating Get Info panel. Follows the picture on screen while it's open.
+@MainActor
+final class InfoPanel: NSObject {
+    private let panel: NSPanel
+    private let stack = NSStackView()
+    private var token = 0
+    private var report = InfoReport()
+    private(set) var shownURL: URL?
+    var ffprobe: URL?
+    var isVisible: Bool { panel.isVisible }
+
+    override init() {
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 540),
+                        styleMask: [.titled, .closable, .resizable, .utilityWindow],
+                        backing: .buffered, defer: true)
+        super.init()
+        panel.title = "Info"
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = true
+        panel.becomesKeyOnlyIfNeeded = true  // arrow keys keep going to the viewer
+        panel.isReleasedWhenClosed = false
+        panel.minSize = NSSize(width: 380, height: 240)
+        panel.maxSize = NSSize(width: 380, height: 4000)
+        panel.center()
+        panel.setFrameAutosaveName("SimpleViewInfoPanel")
+
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 16, right: 16)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let doc = FlippedView()
+        doc.translatesAutoresizingMaskIntoConstraints = false
+        doc.addSubview(stack)
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.documentView = doc
+        panel.contentView = scroll
+        NSLayoutConstraint.activate([
+            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            stack.topAnchor.constraint(equalTo: doc.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
+        ])
+    }
+
+    func show(_ item: MediaItem) {
+        shownURL = nil  // always re-read: the file may have changed
+        update(item)
+        panel.orderFront(nil)
+    }
+
+    func close() { panel.orderOut(nil) }
+
+    /// Shows `item` if it isn't already shown.
+    func update(_ item: MediaItem) {
+        guard item.url != shownURL else { return }
+        shownURL = item.url
+        token += 1
+        let t = token
+        panel.title = "Info – \(item.url.lastPathComponent)"
+        let ffprobe = self.ffprobe
+        Task { [weak self] in
+            let report = await MediaInfo.gather(item.url, kind: item.kind, ffprobe: ffprobe)
+            guard let self, t == self.token else { return }
+            self.render(report)
+        }
+    }
+
+    /// Flattened "Label=Value" text of what's on screen (self-test).
+    var renderedText: String {
+        report.sections.flatMap { s in s.rows.map { "\($0.label)=\($0.value)" } }.joined(separator: "; ")
+    }
+
+    private func render(_ report: InfoReport) {
+        self.report = report
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for section in report.sections {
+            let title = NSTextField(labelWithString: section.title.uppercased())
+            title.font = .systemFont(ofSize: 11, weight: .semibold)
+            title.textColor = .secondaryLabelColor
+            let grid = NSGridView(numberOfColumns: 2, rows: 0)
+            grid.columnSpacing = 10
+            grid.rowSpacing = 5
+            grid.rowAlignment = .firstBaseline
+            for row in section.rows {
+                let label = NSTextField(labelWithString: row.label)
+                label.font = .systemFont(ofSize: 12)
+                label.textColor = .secondaryLabelColor
+                let value = NSTextField(wrappingLabelWithString: row.value)
+                value.font = .systemFont(ofSize: 12)
+                value.isSelectable = true
+                value.preferredMaxLayoutWidth = 240
+                grid.addRow(with: [label, value])
+            }
+            grid.column(at: 0).xPlacement = .trailing
+            grid.column(at: 0).width = 90
+            stack.addArrangedSubview(title)
+            stack.addArrangedSubview(grid)
+            stack.setCustomSpacing(18, after: grid)
+        }
+        if report.latitude != nil {
+            let maps = NSButton(title: "Show in Maps", target: self, action: #selector(showInMaps(_:)))
+            maps.bezelStyle = .rounded
+            stack.addArrangedSubview(maps)
+        }
+    }
+
+    @objc private func showInMaps(_ sender: Any?) {
+        guard let lat = report.latitude, let lon = report.longitude,
+              let url = URL(string: "https://maps.apple.com/?ll=\(lat),\(lon)&q=\(lat),\(lon)") else { return }
+        NSWorkspace.shared.open(url)  // opens the Maps app
+    }
+}
+
 // MARK: - Small views
 
 final class StatusOverlay: NSVisualEffectView {
@@ -1023,6 +1480,10 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
     private var thumbsBeforeFullScreen = false
     private var keyMonitor: Any?
     private var scrollMonitor: Any?
+    private var contextMonitor: Any?
+    private let infoPanel = InfoPanel()
+    /// Where Copy / Copy Path / Copy Image write (a private pasteboard in the self-test).
+    var pasteboard = NSPasteboard.general
 
     // Horizontal-swipe navigation state (one swipe = one step).
     private enum SwipeAxis { case horizontal, vertical }
@@ -1072,6 +1533,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
         buildUI()
         installKeyMonitor()
         installScrollMonitor()
+        installContextMenuMonitor()
+        infoPanel.ffprobe = converter.ffprobe
     }
 
     // MARK: UI construction
@@ -1231,6 +1694,167 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
             if dx < 0 { showNext(nil) } else { showPrevious(nil) }
         }
         return true
+    }
+
+    // MARK: Context menu
+
+    private func installContextMenuMonitor() {
+        // One monitor covers the picture, the video player (which has its own mouse handling)
+        // and the thumbnails. Control-click counts as a right-click, as everywhere on macOS.
+        contextMonitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) { [weak self] event in
+            guard let self, event.window === self.window else { return event }
+            if event.type == .leftMouseDown && !event.modifierFlags.contains(.control) { return event }
+            guard let (item, view) = self.contextTarget(at: event.locationInWindow) else { return event }
+            NSMenu.popUpContextMenu(self.contextMenu(for: item), with: event, for: view)
+            return nil
+        }
+    }
+
+    /// The item under a point in window coordinates: a thumbnail, or the picture/video on screen.
+    func contextTarget(at point: NSPoint) -> (MediaItem, NSView)? {
+        if !thumbScroll.isHidden, thumbScroll.bounds.contains(thumbScroll.convert(point, from: nil)) {
+            guard let path = thumbCollection.indexPathForItem(at: thumbCollection.convert(point, from: nil)),
+                  items.indices.contains(path.item) else { return nil }
+            return (items[path.item], thumbCollection)
+        }
+        if let item = currentItem, mediaArea.bounds.contains(mediaArea.convert(point, from: nil)) {
+            return (item, mediaArea)
+        }
+        return nil
+    }
+
+    func contextMenu(for item: MediaItem) -> NSMenu {
+        let menu = NSMenu()
+        func add(_ title: String, _ action: Selector) {
+            let mi = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = item.url
+            menu.addItem(mi)
+        }
+        let openWith = NSMenuItem(title: "Open With", action: nil, keyEquivalent: "")
+        openWith.submenu = openWithMenu(for: item.url)
+        menu.addItem(openWith)
+        menu.addItem(.separator())
+        add("Get Info", #selector(getInfo(_:)))
+        menu.addItem(.separator())
+        add("Copy", #selector(copyFile(_:)))
+        if item.kind == .image { add("Copy Image", #selector(copyImage(_:))) }
+        add("Copy Path", #selector(copyPath(_:)))
+        menu.addItem(.separator())
+        add("Show in Finder", #selector(showInFinder(_:)))
+        menu.addItem(.separator())
+        add("Move to Trash", #selector(moveToTrash(_:)))
+        return menu
+    }
+
+    /// Apps that can open the file, the default one first (as in Finder), not counting SimpleView.
+    private func openWithMenu(for url: URL) -> NSMenu {
+        let menu = NSMenu()
+        let me = Bundle.main.bundleURL.standardizedFileURL
+        let defaultApp = NSWorkspace.shared.urlForApplication(toOpen: url)?.standardizedFileURL
+        var apps = NSWorkspace.shared.urlsForApplications(toOpen: url).map(\.standardizedFileURL)
+        var seen = Set<String>()
+        apps = apps.filter { $0 != me && seen.insert($0.path).inserted }
+        let name = { (app: URL) in FileManager.default.displayName(atPath: app.path).replacingOccurrences(of: ".app", with: "") }
+        apps.sort { a, b in
+            if a == defaultApp { return true }
+            if b == defaultApp { return false }
+            return name(a).localizedStandardCompare(name(b)) == .orderedAscending
+        }
+        for app in apps {
+            let mi = NSMenuItem(title: name(app) + (app == defaultApp ? " (default)" : ""),
+                                action: #selector(openWithApp(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = [url, app]
+            let icon = NSWorkspace.shared.icon(forFile: app.path)
+            icon.size = NSSize(width: 16, height: 16)
+            mi.image = icon
+            menu.addItem(mi)
+        }
+        if !apps.isEmpty { menu.addItem(.separator()) }
+        let other = NSMenuItem(title: "Other…", action: #selector(openWithOther(_:)), keyEquivalent: "")
+        other.target = self
+        other.representedObject = url
+        menu.addItem(other)
+        return menu
+    }
+
+    /// The item a menu command is about: the one right-clicked, else the one on screen.
+    private func targetItem(_ sender: Any?) -> MediaItem? {
+        if let url = (sender as? NSMenuItem)?.representedObject as? URL {
+            return items.first { $0.url == url } ?? MediaScanner.kind(for: url).map { MediaItem(url: url, kind: $0) }
+        }
+        return currentItem
+    }
+
+    @objc func openWithApp(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [URL], pair.count == 2 else { return }
+        NSWorkspace.shared.open([pair[0]], withApplicationAt: pair[1], configuration: NSWorkspace.OpenConfiguration()) {
+            [weak self] _, error in
+            guard let error else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                NSAlert(error: error).beginSheetModal(for: self.window)
+            }
+        }
+    }
+
+    @objc func openWithOther(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.message = "Choose an app to open “\(url.lastPathComponent)”"
+        panel.prompt = "Open"
+        panel.beginSheetModal(for: window) { response in
+            guard response == .OK, let app = panel.url else { return }
+            NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+        }
+    }
+
+    /// Like Finder's Copy: the file itself, so it can be pasted into Finder, Mail, chats, …
+    @objc(copy:) func copyFile(_ sender: Any?) {
+        guard let item = targetItem(sender) else { return }
+        pasteboard.clearContents()
+        pasteboard.writeObjects([item.url as NSURL])
+    }
+
+    /// The picture's pixels, for apps that take an image but not a file.
+    @objc func copyImage(_ sender: Any?) {
+        guard let item = targetItem(sender), item.kind == .image else { return }
+        let url = item.url
+        Task { [weak self] in
+            // Full resolution, camera rotation applied; decoded off the main thread.
+            let decoded = await Task.detached(priority: .userInitiated) {
+                ImageDecoder.decode(url: url, maxPixel: 16384)
+            }.value
+            guard let self, let cg = decoded?.frames.first else { return NSSound.beep() }
+            let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            self.pasteboard.clearContents()
+            self.pasteboard.writeObjects([image])
+        }
+    }
+
+    @objc func copyPath(_ sender: Any?) {
+        guard let item = targetItem(sender) else { return }
+        pasteboard.clearContents()
+        pasteboard.setString(item.url.path, forType: .string)
+    }
+
+    @objc func showInFinder(_ sender: Any?) {
+        guard let item = targetItem(sender) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([item.url])
+    }
+
+    @objc func getInfo(_ sender: Any?) {
+        guard let item = targetItem(sender) else { return }
+        // From the menu bar (⌘I) it toggles, like Preview's inspector.
+        if !(sender is NSMenuItem && (sender as? NSMenuItem)?.representedObject != nil),
+           infoPanel.isVisible, infoPanel.shownURL == item.url {
+            infoPanel.close()
+            return
+        }
+        infoPanel.show(item)
     }
 
     private func installKeyMonitor() {
@@ -1454,6 +2078,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
         stopVideo()
         status.hide()
         emptyState.isHidden = true
+        if infoPanel.isVisible { infoPanel.update(item) }
         currentImage = nil
         imageSettled = false
         slideStartedAt = Date()
@@ -1808,7 +2433,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
     // MARK: Trash (with undo)
 
     @objc func moveToTrash(_ sender: Any?) {
-        guard let item = currentItem else { return }
+        guard let item = targetItem(sender) else { return }
         if UserDefaults.standard.bool(forKey: "SkipTrashConfirmation") {
             trash(item)
             return
@@ -1909,7 +2534,10 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
         case #selector(rotate(_:)), #selector(zoomIn(_:)), #selector(zoomOut(_:)),
              #selector(zoomToFit(_:)), #selector(zoomToActualSize(_:)):
             return isMain && currentItem?.kind == .image && imageView.hasImage
-        case #selector(moveToTrash(_:)): return isMain && currentItem != nil
+        case #selector(moveToTrash(_:)): return targetItem(item) != nil && (isMain || item is NSMenuItem)
+        case #selector(copyFile(_:)), #selector(copyPath(_:)), #selector(showInFinder(_:)), #selector(getInfo(_:)):
+            return targetItem(item) != nil
+        case #selector(copyImage(_:)): return targetItem(item)?.kind == .image
         case #selector(togglePlayback(_:)): return isMain && playerView.player != nil
         case #selector(toggleSlideshow(_:)):
             if let menuItem = item as? NSMenuItem {
@@ -2069,6 +2697,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSToolbarDelegate,
         stopVideo()
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
+        if let contextMonitor { NSEvent.removeMonitor(contextMonitor) }
         directoryWatcher?.cancel()
         rescanTimer?.invalidate()
         converter.cleanup()
@@ -2229,6 +2858,79 @@ extension ViewerController {
             let canvasURL = imageView.fileURLForDrag?()
             let thumbWriter = collectionView(thumbCollection, pasteboardWriterForItemAt: IndexPath(item: index, section: 0)) as? NSURL
             print("drag: canvas=\(canvasURL?.lastPathComponent ?? "nil") thumb=\(thumbWriter?.lastPathComponent ?? "nil") current=\(items[index].url.lastPathComponent)")
+            // Right-click menu, Copy / Copy Path / Copy Image, and Get Info.
+            if let i = items.firstIndex(where: { $0.url.lastPathComponent == "photo.heic" }) {
+                let target = items[i]
+                let menu = contextMenu(for: target)
+                print("context menu: \(menu.items.filter { !$0.isSeparatorItem }.map(\.title))")
+                pasteboard = NSPasteboard(name: NSPasteboard.Name("SimpleView.selftest"))
+                let sender = NSMenuItem()
+                sender.representedObject = target.url
+                copyFile(sender)
+                let copied = (pasteboard.readObjects(forClasses: [NSURL.self]) as? [URL])?.first
+                copyPath(sender)
+                let path = pasteboard.string(forType: .string)
+                print("copy: file=\(copied?.lastPathComponent ?? "nil") path ok=\(path == target.url.path)")
+                copyImage(sender)
+                let t0 = Date()
+                while !pasteboard.canReadObject(forClasses: [NSImage.self]), Date().timeIntervalSince(t0) < 10 { await sleep(0.1) }
+                print("copy image: \(pasteboard.canReadObject(forClasses: [NSImage.self]))")
+                pasteboard = .general
+
+                show(index: i)
+                await sleep(0.3)
+                let center = mediaArea.convert(NSPoint(x: mediaArea.bounds.midX, y: mediaArea.bounds.midY), to: nil)
+                let onCanvas = contextTarget(at: center)?.0 == target
+                _ = key(17, "t")
+                await sleep(0.8)
+                let other = (i + 1) % items.count
+                var onThumb = false
+                if let frame = thumbCollection.layoutAttributesForItem(at: IndexPath(item: other, section: 0))?.frame {
+                    thumbCollection.scrollToItems(at: [IndexPath(item: other, section: 0)], scrollPosition: .centeredHorizontally)
+                    await sleep(0.3)
+                    let p = thumbCollection.convert(NSPoint(x: frame.midX, y: frame.midY), to: nil)
+                    onThumb = contextTarget(at: p)?.0 == items[other]
+                }
+                _ = key(17, "t")
+                print("right-click: canvas=\(onCanvas) thumb=\(onThumb)")
+
+                getInfo(sender)
+                let t1 = Date()
+                while infoPanel.renderedText.isEmpty, Date().timeIntervalSince(t1) < 10 { await sleep(0.1) }
+                print("info panel: visible=\(infoPanel.isVisible) | \(infoPanel.renderedText)")
+                infoPanel.close()
+            }
+            // Info for a geotagged photo (EXIF + GPS written here with ImageIO) and for videos.
+            let geo = FileManager.default.temporaryDirectory.appendingPathComponent("simpleview-geo-\(getpid()).jpg")
+            if let cg = imagePipeline.cached(items[index].url)?.frames.first ?? currentImage?.frames.first,
+               let dest = CGImageDestinationCreateWithURL(geo as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
+                let props: [CFString: Any] = [
+                    kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFMake: "Apple", kCGImagePropertyTIFFModel: "iPhone 15 Pro"],
+                    kCGImagePropertyExifDictionary: [
+                        kCGImagePropertyExifDateTimeOriginal: "2024:06:01 12:34:56",
+                        kCGImagePropertyExifOffsetTimeOriginal: "+02:00",
+                        kCGImagePropertyExifFNumber: 1.8, kCGImagePropertyExifExposureTime: 1.0 / 120,
+                        kCGImagePropertyExifISOSpeedRatings: [50], kCGImagePropertyExifFocalLength: 6.9,
+                        kCGImagePropertyExifFocalLenIn35mmFilm: 24,
+                    ],
+                    kCGImagePropertyGPSDictionary: [
+                        kCGImagePropertyGPSLatitude: 47.3769, kCGImagePropertyGPSLatitudeRef: "N",
+                        kCGImagePropertyGPSLongitude: 8.5417, kCGImagePropertyGPSLongitudeRef: "E",
+                        kCGImagePropertyGPSAltitude: 408.0, kCGImagePropertyGPSAltitudeRef: 0,
+                    ],
+                ]
+                CGImageDestinationAddImage(dest, cg, props as CFDictionary)
+                CGImageDestinationFinalize(dest)
+                let r = await MediaInfo.gather(geo, kind: .image, ffprobe: converter.ffprobe)
+                let text = r.sections.flatMap { s in s.rows.map { "\($0.label)=\($0.value)" } }.joined(separator: "; ")
+                print("info geo: \(text) | lat=\(r.latitude ?? 0)")
+                try? FileManager.default.removeItem(at: geo)
+            }
+            for name in ["clip_h264.mp4", "clip_vp9.webm"] {
+                guard let v = items.first(where: { $0.url.lastPathComponent == name }) else { continue }
+                let r = await MediaInfo.gather(v.url, kind: .video, ffprobe: converter.ffprobe)
+                print("info \(v.url.pathExtension): \(r.sections.flatMap { s in s.rows.map { "\($0.label)=\($0.value)" } }.joined(separator: "; "))")
+            }
             print("SELFTEST DONE")
             NSApp.terminate(nil)
         }
@@ -2312,11 +3014,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         submenu("File", [
             item("Open…", #selector(ViewerController.openDocument(_:)), "o", target: viewer),
             .separator(),
+            item("Get Info", #selector(ViewerController.getInfo(_:)), "i", target: viewer),
+            item("Show in Finder", #selector(ViewerController.showInFinder(_:)), "r", [.command, .shift], target: viewer),
+            .separator(),
             item("Close Window", #selector(NSWindow.performClose(_:)), "w"),
         ])
         submenu("Edit", [
             item("Undo", Selector(("undo:")), "z"),
             item("Redo", Selector(("redo:")), "z", [.command, .shift]),
+            .separator(),
+            // Plain "copy:" through the responder chain, so ⌘C still copies selected text in the Info panel.
+            item("Copy", #selector(ViewerController.copyFile(_:)), "c"),
+            item("Copy Image", #selector(ViewerController.copyImage(_:)), "c", [.command, .shift], target: viewer),
+            item("Copy Path", #selector(ViewerController.copyPath(_:)), "c", [.command, .option], target: viewer),
             .separator(),
             item("Move to Trash", #selector(ViewerController.moveToTrash(_:)), "\u{8}", target: viewer),
         ])

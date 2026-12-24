@@ -30,6 +30,12 @@ single Swift file, about 400 KB once built, with no dependencies.
   videos play to the end. Space pauses it, Esc ends it.
 - **Drag files out** like in Finder: drag the picture (or a thumbnail) into Finder, Mail, a
   browser upload or any other app to copy the file there.
+- **Right-click** the picture, the video or a thumbnail for Finder's file actions: Open With,
+  Get Info, Copy (the file), Copy Image (the pixels), Copy Path, Show in Finder and Move to Trash.
+- **Get Info** (⌘I): file details plus, where the file has them, when and with what camera the
+  photo was taken, lens and exposure, GPS location with a Show in Maps button, and for videos
+  duration, codec, resolution, frame rate, audio and recording date. Everything is read from the
+  file itself; nothing is looked up online.
 - **Move to Trash** with undo (⌘Z).
 - Drag and drop files or folders onto the window, and use Finder's **Open With**.
 
@@ -91,6 +97,10 @@ scripts/make-default.sh --videos   # images and common video formats
 | Slideshow | S to start, Space to pause, Esc to stop (interval in View menu) | Toolbar button |
 | Copy the file somewhere else | | Drag the picture or a thumbnail out (⌘-drag when zoomed in) |
 | Move to Trash | Delete or ⌘⌫ (undo with ⌘Z) | |
+| File actions | | Right-click (or Control-click) the picture, video or a thumbnail |
+| Get Info | ⌘I | |
+| Copy file / image / path | ⌘C / ⇧⌘C / ⌥⌘C | |
+| Show in Finder | ⇧⌘R | |
 | Open | ⌘O | Drop a file or folder on the window |
 
 ## Development

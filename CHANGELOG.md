@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Right-click menu** on the picture, the video and the thumbnails (Control-click works too): Open With, Get Info, Copy, Copy Image, Copy Path, Show in Finder and Move to Trash. The same commands are in the File and Edit menus (⌘I, ⌘C, ⇧⌘C, ⌥⌘C, ⇧⌘R).
+- **Get Info** panel: name, kind, size, created and modified dates and folder; image dimensions, format and color profile; when the photo was taken, camera, lens, exposure and focal length; GPS coordinates, altitude and direction with **Show in Maps**; for videos duration, codec, resolution, frame rate, bit rate, audio, recording date, camera and location (via ffprobe for formats macOS can't open). The panel follows the picture on screen while it's open.
+
 ---
 
 ## [1.1.0] - 2026-12-21

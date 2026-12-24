@@ -69,5 +69,13 @@ check  "slideshow advances"                      'slideshow: running=true advanc
 check  "slideshow pauses on Space"               'slideshow paused: paused=true stayed=true .*Slideshow paused'
 check  "Esc stops the slideshow"                 'slideshow Esc: running=false paused=false'
 check  "picture and thumbnail drag out the file" 'drag: canvas=([^ ]+) thumb=\1 current=\1$'
+check  "context menu has the Finder actions"    'context menu: \["Open With", "Get Info", "Copy", "Copy Image", "Copy Path", "Show in Finder", "Move to Trash"\]'
+check  "Copy and Copy Path"                      'copy: file=photo\.heic path ok=true'
+check  "Copy Image"                              'copy image: true'
+check  "right-click finds picture and thumbnail" 'right-click: canvas=true thumb=true'
+check  "Get Info panel shows the file"           'info panel: visible=true \| Name=photo\.heic; Kind=.*Dimensions='
+check  "photo info: camera, exposure, GPS"       'info geo: .*Taken=.*\(UTC\+02:00\).*Camera=Apple iPhone 15 Pro.*1/120 s  ·  ƒ/1\.8  ·  ISO 50.*Coordinates=47\.37690° N, 8\.54170° E; Altitude=408 m'
+check  "video info (AVFoundation)"               'info mp4: .*Duration=.*Codec=H\.264'
+check  "video info (ffprobe for WebM)"           'info webm: .*Codec=VP9'
 check  "finished"                                'SELFTEST DONE'
 exit $fail
